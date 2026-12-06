@@ -8,7 +8,10 @@
 
 import { auth } from "./firebase";
 
-const API_URL = import.meta.env.VITE_AI_API_URL; // e.g. http://localhost:8787
+// Local development: VITE_AI_API_URL, e.g. http://localhost:8787 (or the dev plugin).
+// Live site (Vercel): the serverless function in /api answers on the site's own address, so nothing to set.
+const API_URL =
+  import.meta.env.VITE_AI_API_URL || (import.meta.env.PROD && typeof window !== "undefined" ? window.location.origin : "");
 const TIMEOUT_MS = 30000;
 
 // A mismatch or a suspicious photo is rejected outright only when the model is this sure
