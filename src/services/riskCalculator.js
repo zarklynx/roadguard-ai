@@ -86,12 +86,12 @@ export const FIELDS = [
     reason: "Illegal parking", fix: "Enforce no-parking rules and provide designated parking.",
   },
   {
-    key: "previousAccidents", label: "Previous accidents (last year)", category: "history",
+    key: "previousAccidents", noPhoto: true, label: "Previous accidents (last year)", category: "history",
     options: [["None", 0], ["1-2", 2], ["3-5", 4], ["6 or more", 5]],
     reason: "History of accidents", fix: "Conduct a safety audit and add speed control measures.",
   },
   {
-    key: "nearMiss", label: "Near-miss incidents", category: "history",
+    key: "nearMiss", noPhoto: true, label: "Near-miss incidents", category: "history",
     options: [["None", 0], ["Rare", 2], ["Frequent", 5]],
     reason: "Frequent near-miss incidents", fix: "Add speed limit signage, rumble strips and enforcement cameras.",
   },
@@ -101,11 +101,46 @@ export const FIELDS = [
     reason: "Adverse weather", fix: "Add reflective markings and weather warning signs.",
   },
   {
-    key: "timeOfDay", label: "Time of day", category: "weather",
+    key: "timeOfDay", noPhoto: true, label: "Time of day", category: "weather",
     options: [["Daytime", 0], ["Peak hours", 3], ["Night", 4]],
     reason: "Risky time of day", fix: "Improve lighting and add reflective road studs.",
   },
 ];
+
+// Parameters that cannot be proven by a photo (history, timing). They are answered without a photo
+// and are never sent to the AI photo check. FIELDS marks them with `noPhoto: true`.
+
+/**
+ * Which parameters an inspector must assess for each complaint type.
+ *  primary: the parameters the complaint is about; they must be answered AND photographed (AI-validated)
+ *  related: conditions that make this hazard more dangerous; recommended, optional
+ */
+export const HAZARD_PARAMETERS = {
+  "Pothole": {
+    primary: ["potholes", "surface"],
+    related: ["roadWidth", "vehicleDensity", "weather", "streetlights"],
+  },
+  "Broken signal": {
+    primary: ["signal"],
+    related: ["zebra", "congestion", "vehicleDensity", "pedestrianDensity", "timeOfDay"],
+  },
+  "Poor lighting": {
+    primary: ["streetlights"],
+    related: ["visibility", "blindTurns", "zebra", "pedestrianDensity", "timeOfDay"],
+  },
+  "Dangerous turn": {
+    primary: ["blindTurns", "visibility"],
+    related: ["roadWidth", "surface", "streetlights", "vehicleDensity", "nearMiss"],
+  },
+  "Heavy traffic": {
+    primary: ["congestion", "vehicleDensity"],
+    related: ["illegalParking", "signal", "pedestrianDensity", "roadWidth", "timeOfDay"],
+  },
+  "Near-miss": {
+    primary: ["nearMiss"],
+    related: ["vehicleDensity", "pedestrianDensity", "zebra", "signal", "visibility", "blindTurns"],
+  },
+};
 
 /* ---------------- Community feedback ---------------- */
 
@@ -153,13 +188,20 @@ export function reportsForRoad(road, reports) {
 }
 
 /**
- * Re-score every assessed road using its community reports.
- * Roads saved without raw inputs (e.g. seed data) keep their stored score.
+ * Prepare assessed roads for display.
+ * - Keeps only the LATEST assessment per road (re-inspecting a road replaces its old marker/row).
+ * - Attaches the number of complaints that belong to each road.
+ * The score itself always comes from the inspector's assessment; complaints feed the inspection queue.
  */
 export function scoreRoads(assessments, reports) {
-  // The score comes only from the inspector's assessment.
-  // Complaints are attached as a count (they feed the inspection queue, not the score).
-  return assessments.map((a) => ({
+  const time = (a) => a.createdAt?.toMillis?.() ?? 0;
+  const latest = new Map();
+  for (const a of [...assessments].sort((x, y) => time(y) - time(x))) {
+    const key = norm(a.roadName) || a.id;
+    if (!latest.has(key)) latest.set(key, { ...a, assessmentCount: 1 });
+    else latest.get(key).assessmentCount += 1;
+  }
+  return [...latest.values()].map((a) => ({
     ...a,
     communityCount: reportsForRoad(a, reports).length,
   }));

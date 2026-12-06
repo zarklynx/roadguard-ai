@@ -1,24 +1,28 @@
-import { useState } from "react";
-import { addDoc, collection, getDocs, limit, query, serverTimestamp, where } from "firebase/firestore";
+import { useRef, useState } from "react";
+import { useSearchParams, Link } from "react-router-dom";
+import { collection, doc, getDocs, limit, query, serverTimestamp, where, writeBatch } from "firebase/firestore";
 import { MapContainer, TileLayer, Marker, useMapEvents } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import markerIcon from "leaflet/dist/images/marker-icon.png";
 import markerShadow from "leaflet/dist/images/marker-shadow.png";
 import { db } from "../services/firebase";
+import { useAuth } from "../context/AuthContext";
 import { compressImage, getPosition } from "../services/image";
 import { analyzePhoto, checkComplaint, hashPhoto } from "../services/aiDetection";
+import { validateComplaintPhoto, aiConfigured } from "../services/aiValidation";
+import { approvePhoto } from "../services/photoGate";
 import { distanceMeters } from "../services/riskCalculator";
+import { HAZARD_TYPES, STATUS, MAX_DISTANCE_M } from "../services/constants";
 
 const pin = L.icon({ iconUrl: markerIcon, shadowUrl: markerShadow, iconSize: [25, 41], iconAnchor: [12, 41] });
 
-const TYPES = ["Pothole", "Broken signal", "Dangerous turn", "Heavy traffic", "Poor lighting", "Near-miss"];
 const SEVERITY = ["Low", "Medium", "High"];
 const FREQUENCY = ["Rarely", "Sometimes", "Daily"];
 const TIMES = ["Morning", "Afternoon", "Evening", "Night"];
 
-const MAX_DISTANCE_M = 500;   // reporter must be this close to the pin, otherwise flagged
-const MAX_PER_DAY = 5;        // complaints per device per 24 hours
+const MAX_PER_DAY = 5;                       // complaints per user per 24 hours
+const MAX_PHOTO_AGE_MS = 24 * 60 * 60 * 1000; // a photo older than this was probably not taken just now
 
 const card = { background: "#fff", border: "1px solid #e5e7eb", borderRadius: 12, padding: 16, marginTop: 12 };
 const input = { width: "100%", padding: 8, borderRadius: 8, border: "1px solid #d1d5db", boxSizing: "border-box" };
@@ -45,27 +49,20 @@ function Select({ label, value, onChange, options }) {
   );
 }
 
-// Anonymous per-device ID, used only to limit spam
-function deviceId() {
-  try {
-    let id = localStorage.getItem("rg_device");
-    if (!id) {
-      id = crypto.randomUUID();
-      localStorage.setItem("rg_device", id);
-    }
-    return id;
-  } catch {
-    return "unknown";
-  }
-}
-
 export default function FileComplaint() {
+  const { user } = useAuth();
+  const [params] = useSearchParams();
+  const startLat = parseFloat(params.get("lat"));
+  const startLng = parseFloat(params.get("lng"));
+
   const [roadName, setRoadName] = useState("");
-  const [pos, setPos] = useState(null);
-  const [form, setForm] = useState({ type: TYPES[0], severity: "Medium", frequency: "Sometimes", time: "Morning", description: "" });
-  const [photo, setPhoto] = useState(null); // { photo, hash, counts, checking, aiError }
+  const [pos, setPos] = useState(Number.isFinite(startLat) && Number.isFinite(startLng) ? [startLat, startLng] : null);
+  const [form, setForm] = useState({ type: HAZARD_TYPES[0], severity: "Medium", frequency: "Sometimes", time: "Morning", description: "" });
+  // { photo, hash, takenAt, old, counts?, remote?, checking, unavailable? }
+  const [photo, setPhoto] = useState(null);
   const [status, setStatus] = useState("");
   const [done, setDone] = useState(null);
+  const checkId = useRef(0); // ignore results of an older photo/type check
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
 
   const useMyLocation = async () => {
@@ -74,39 +71,72 @@ export default function FileComplaint() {
     else setStatus("Could not get your location. Tap the map to place the pin instead.");
   };
 
+  // Run the vision model first. If it is not configured or fails, fall back to the in-browser object detector.
+  const runChecks = async (img, type) => {
+    const remote = await validateComplaintPhoto(img, type);
+    if (remote) return { remote };
+    // The vision model is configured but did not answer: do not fall back to a weaker check
+    if (aiConfigured()) return { unavailable: true };
+    try {
+      return { counts: await analyzePhoto(img) };
+    } catch (err) {
+      console.error(err);
+      return { unavailable: true };
+    }
+  };
+
   const onPhoto = async (e) => {
     const file = e.target.files[0];
+    setDone(null);
     if (!file) return setPhoto(null);
     try {
       const img = await compressImage(file);
       const hash = await hashPhoto(img);
-      setPhoto({ photo: img, hash, checking: true });
-      try {
-        const counts = await analyzePhoto(img);
-        setPhoto({ photo: img, hash, counts });
-      } catch (err) {
-        console.error(err);
-        setPhoto({ photo: img, hash, aiError: true });
-      }
+      const old = file.lastModified ? Date.now() - file.lastModified > MAX_PHOTO_AGE_MS : false;
+      const base = { photo: img, hash, old };
+      const id = ++checkId.current;
+      setPhoto({ ...base, checking: true, forType: form.type });
+      const result = await runChecks(img, form.type);
+      if (id === checkId.current) setPhoto({ ...base, ...result, forType: form.type });
     } catch {
       setStatus("Could not read that image.");
     }
   };
 
-  // AI verdict follows the chosen hazard type, so changing the type re-evaluates the same photo
+  // If the hazard type changes after the photo was checked, check the same photo again
+  const onTypeChange = async (e) => {
+    const type = e.target.value;
+    setForm({ ...form, type });
+    if (!photo) return;
+    recheck(type);
+  };
+
+  // Run the AI check again on the current photo (type changed, or the first attempt failed)
+  const recheck = async (type = form.type) => {
+    if (!photo) return;
+    const { photo: img, hash, old } = photo;
+    const id = ++checkId.current;
+    setPhoto({ photo: img, hash, old, checking: true, forType: type });
+    const result = await runChecks(img, type);
+    if (id === checkId.current) setPhoto({ photo: img, hash, old, ...result, forType: type });
+  };
+
   const aiVerdict = () => {
     if (!photo) return null;
     if (photo.checking) return { status: "checking", note: "AI is checking your photo…" };
-    if (photo.aiError) return { status: "unverified", note: "AI unavailable; an inspector will check on site" };
-    return checkComplaint(form.type, photo.counts);
+    if (photo.remote) return photo.remote;
+    if (photo.unavailable) return { status: "unverified", unavailable: true, note: "AI check unavailable" };
+    return { source: "coco", ...checkComplaint(form.type, photo.counts) };
   };
 
   const submit = async (e) => {
     e.preventDefault();
+    if (!user) return setStatus("Still connecting. Please try again in a moment.");
     if (!roadName.trim()) return setStatus("Please enter the road name.");
     if (!pos) return setStatus("Please set the location (use my location or tap the map).");
-    if (!photo) return setStatus("A photo is required so the complaint can be verified.");
-    if (photo.checking) return setStatus("Please wait: AI is still checking your photo.");
+    const ai = aiVerdict();
+    const gate = approvePhoto(ai, "complaint");
+    if (!gate.ok) return setStatus(gate.reason);
 
     setStatus("Verifying your complaint...");
     try {
@@ -114,9 +144,8 @@ export default function FileComplaint() {
       const dup = await getDocs(query(collection(db, "reports"), where("photoHash", "==", photo.hash), limit(1)));
       if (!dup.empty) return setStatus("This photo has already been submitted. Please take a new photo of the problem.");
 
-      // 2. Limit complaints per device per day
-      const id = deviceId();
-      const mine = await getDocs(query(collection(db, "reports"), where("deviceId", "==", id)));
+      // 2. Limit complaints per user per day
+      const mine = await getDocs(query(collection(db, "reports"), where("uid", "==", user.uid)));
       const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
       const recent = mine.docs.filter((d) => (d.data().createdAt?.toMillis?.() ?? 0) > dayAgo).length;
       if (recent >= MAX_PER_DAY) return setStatus(`Daily limit reached (${MAX_PER_DAY} complaints). Please try again tomorrow.`);
@@ -126,44 +155,63 @@ export default function FileComplaint() {
       const distance = here ? Math.round(distanceMeters({ lat: pos[0], lng: pos[1] }, here)) : null;
       const locationVerified = distance !== null && distance <= MAX_DISTANCE_M;
 
-      // 4. Does the photo match the hazard type?
-      const ai = aiVerdict();
-      const needsReview = !locationVerified || ai.status === "inconsistent";
+      // 4. Anything that deserves a closer look by an inspector
+      const needsReview = !locationVerified || ai.status === "inconsistent" || photo.old;
 
-      await addDoc(collection(db, "reports"), {
+      // The photo lives in its own document so the public map never has to download images
+      const reportRef = doc(collection(db, "reports"));
+      const batch = writeBatch(db);
+      batch.set(reportRef, {
         ...form,
         roadName: roadName.trim(),
         lat: pos[0],
         lng: pos[1],
-        photo: photo.photo,
+        uid: user.uid,
         photoHash: photo.hash,
-        deviceId: id,
+        photoOld: photo.old,
         reporterDistanceM: distance,
         locationVerified,
         aiStatus: ai.status,
         aiNote: ai.note,
+        aiSource: ai.source || "none",
+        aiAuthentic: ai.authentic || "unknown",
         needsReview,
-        status: "Pending",
+        status: STATUS.PENDING,
+        history: [{ status: STATUS.PENDING, at: new Date().toISOString(), by: "citizen", note: "Complaint filed" }],
         createdAt: serverTimestamp(),
       });
+      batch.set(doc(db, "reportPhotos", reportRef.id), {
+        uid: user.uid,
+        before: photo.photo,
+        beforeHash: photo.hash,
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
 
-      setDone({ locationVerified, distance, ai, needsReview });
+      setDone({ locationVerified, distance, ai, needsReview, old: photo.old });
       setStatus("");
       setForm({ ...form, description: "" });
       setPhoto(null);
     } catch (err) {
       console.error(err);
-      setStatus("Submit failed. Check your Firebase config and rules.");
+      setStatus(
+        err.code === "permission-denied"
+          ? "Submit failed: Firestore rules blocked the save (publish firestore.rules and enable Anonymous sign-in)."
+          : `Submit failed: ${err.code || err.message}`
+      );
     }
   };
 
   const verdict = aiVerdict();
+  const gate = approvePhoto(verdict, "complaint");
 
   return (
-    <div style={{ maxWidth: 800, margin: "0 auto", padding: 24, fontFamily: "system-ui, sans-serif" }}>
-      <h1 style={{ margin: 0 }}>File a Road Complaint</h1>
+    <div style={{ maxWidth: 800, margin: "0 auto", padding: 24 }}>
+      <h1 style={{ margin: 0 }}>Report a Road Problem</h1>
       <p style={{ color: "#6b7280" }}>
-        Take a photo of the problem and tell us where it is. Complaints are checked for location and photo match, then an inspector visits the road.
+        Take a photo of the problem and tell us where it is. Your photo is checked by AI to confirm it is real and matches the problem,
+        then an inspector visits the road. You can follow progress under <Link to="/my-reports">My Reports</Link>.
+        {!aiConfigured() && " (Advanced AI check is not configured; a basic check is used.)"}
       </p>
 
       <form onSubmit={submit}>
@@ -171,7 +219,7 @@ export default function FileComplaint() {
           <label>Road name</label>
           <input style={input} value={roadName} onChange={(e) => setRoadName(e.target.value)} placeholder="e.g. Station Road" />
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12, marginTop: 12 }}>
-            <Select label="What is the problem?" value={form.type} onChange={set("type")} options={TYPES} />
+            <Select label="What is the problem?" value={form.type} onChange={onTypeChange} options={HAZARD_TYPES} />
             <Select label="Severity" value={form.severity} onChange={set("severity")} options={SEVERITY} />
             <Select label="How often?" value={form.frequency} onChange={set("frequency")} options={FREQUENCY} />
             <Select label="Time of day" value={form.time} onChange={set("time")} options={TIMES} />
@@ -179,12 +227,26 @@ export default function FileComplaint() {
           <label style={{ display: "block", marginTop: 12 }}>Description (optional)</label>
           <textarea style={{ ...input, minHeight: 70 }} value={form.description} onChange={set("description")} placeholder="Describe what you saw..." />
 
-          <label style={{ display: "block", marginTop: 12 }}>Photo of the problem (required)</label>
+          <label style={{ display: "block", marginTop: 12 }}>Photo of the problem (required, take it on the spot)</label>
           <input type="file" accept="image/*" capture="environment" onChange={onPhoto} />
           {photo && <img src={photo.photo} alt="preview" style={{ display: "block", maxWidth: 220, marginTop: 8, borderRadius: 8 }} />}
+          {photo?.old && (
+            <div style={{ fontSize: 13, color: "#b45309", marginTop: 4 }}>⚠ This photo looks older than 24 hours; the complaint will be flagged for review.</div>
+          )}
           {verdict && (
             <div style={{ fontSize: 13, color: BADGE[verdict.status].color, marginTop: 4 }}>
               {BADGE[verdict.status].icon} AI: {verdict.note}
+              {gate.basic && " — the basic checker cannot confirm this problem type; an inspector will verify it on site."}
+            </div>
+          )}
+          {photo && !gate.ok && !gate.pending && (
+            <div style={{ fontSize: 13, color: "#dc2626", marginTop: 4 }}>
+              {gate.reason}
+              {gate.retry && (
+                <button type="button" onClick={() => recheck()} style={{ marginLeft: 8, padding: "2px 10px", borderRadius: 8, border: "1px solid #d1d5db", background: "#f9fafb", cursor: "pointer" }}>
+                  Check again
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -204,9 +266,14 @@ export default function FileComplaint() {
           {pos && <small style={{ color: "#6b7280" }}>Selected: {pos[0].toFixed(5)}, {pos[1].toFixed(5)}</small>}
         </div>
 
-        <button type="submit" style={{ marginTop: 16, padding: "12px 24px", background: "#2563eb", color: "#fff", border: 0, borderRadius: 10, fontSize: 16, cursor: "pointer" }}>
-          Submit complaint
+        <button
+          type="submit"
+          disabled={!gate.ok}
+          style={{ marginTop: 16, padding: "12px 24px", background: gate.ok ? "#2563eb" : "#9ca3af", color: "#fff", border: 0, borderRadius: 10, fontSize: 16, cursor: gate.ok ? "pointer" : "not-allowed" }}
+        >
+          {gate.pending ? "Checking photo…" : "Submit complaint"}
         </button>
+        {!gate.ok && !photo && <p style={{ color: "#6b7280", fontSize: 13, margin: "6px 0 0" }}>{gate.reason}</p>}
         {status && <p style={{ color: "#4b5563" }}>{status}</p>}
       </form>
 
@@ -223,6 +290,7 @@ export default function FileComplaint() {
           <p style={{ margin: "6px 0", color: BADGE[done.ai.status].color }}>
             {BADGE[done.ai.status].icon} Photo check: {done.ai.note}
           </p>
+          <p style={{ margin: "6px 0" }}>Track it under <Link to="/my-reports">My Reports</Link>.</p>
         </div>
       )}
     </div>

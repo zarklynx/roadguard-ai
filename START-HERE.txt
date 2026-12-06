@@ -1,0 +1,22 @@
+RoadGuard AI - get the photo check working
+
+EASIEST: run it inside "npm run dev" (no second program)
+  1. Copy  photo-check-plugin.mjs  next to your vite.config.js (project root, beside package.json).
+     Also copy the  server  folder to the project root.
+  2. Open vite.config.js and add two things:
+        import photoCheck from "./photo-check-plugin.mjs";
+        ...
+        plugins: [react(), photoCheck()],        <- add photoCheck() to your existing plugins list
+  3. In your web app's .env add these two lines:
+        ANTHROPIC_API_KEY=your-key-from-console.anthropic.com      (add some credit there)
+        VITE_AI_API_URL=http://localhost:5173
+  4. Stop and restart  npm run dev.  The terminal should print:
+        RoadGuard photo check active at /api/validate-photo
+     Then reload localhost:5173 and upload a photo.
+
+ALTERNATIVE: run it as a separate program
+  1. Open server\.env, fill in ANTHROPIC_API_KEY and FIREBASE_API_KEY (= your VITE_FIREBASE_API_KEY).
+  2. Windows: double-click start-server.bat   |   Mac/Linux: ./start-server.sh   (leave the window open)
+     It should print:  Photo validation server on :8787 using claude-sonnet-5-5
+  3. Web app .env:  VITE_AI_API_URL=http://localhost:8787   then restart npm run dev.
+  This is also how you run it on a real website (deploy the server folder, see server\README.md).

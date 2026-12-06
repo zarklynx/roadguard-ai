@@ -1,14 +1,22 @@
 import { NavLink } from "react-router-dom";
-import { ShieldCheck } from "lucide-react";
+import { ShieldCheck, LogOut } from "lucide-react";
+import { useAuth } from "../context/AuthContext";
 
-const links = [
-  { to: "/", label: "Dashboard" },
-  { to: "/complaint", label: "File Complaint" },
-  { to: "/inspector", label: "Inspector" },
-  { to: "/map", label: "Risk Map" },
+const publicLinks = [
+  { to: "/", label: "Map" },
+  { to: "/reports", label: "Community Reports" },
+  { to: "/complaint", label: "Report a Problem" },
+  { to: "/my-reports", label: "My Reports" },
+];
+const inspectorLinks = [
+  { to: "/dashboard", label: "Dashboard" },
+  { to: "/inspector", label: "Inspect" },
 ];
 
 export default function Navbar() {
+  const { isInspector, logout, user } = useAuth();
+  const links = isInspector ? [...publicLinks, ...inspectorLinks] : [...publicLinks, { to: "/login", label: "Inspector Login" }];
+
   return (
     <nav
       style={{
@@ -19,7 +27,7 @@ export default function Navbar() {
       <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 18 }}>
         <ShieldCheck size={22} color="#38bdf8" /> RoadGuard AI
       </div>
-      <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+      <div style={{ display: "flex", gap: 16, flexWrap: "wrap", flex: 1 }}>
         {links.map((l) => (
           <NavLink
             key={l.to}
@@ -37,6 +45,17 @@ export default function Navbar() {
           </NavLink>
         ))}
       </div>
+      {isInspector && (
+        <span style={{ fontSize: 13, color: "#94a3b8" }}>Inspector: {user?.email}</span>
+      )}
+      {isInspector && (
+        <button
+          onClick={logout}
+          style={{ display: "flex", alignItems: "center", gap: 6, background: "transparent", color: "#cbd5e1", border: "1px solid #334155", borderRadius: 8, padding: "4px 10px", cursor: "pointer" }}
+        >
+          <LogOut size={14} /> Log out
+        </button>
+      )}
     </nav>
   );
 }

@@ -1,0 +1,47 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+
+    // An inspector is anyone with a users/{uid} document whose role is "inspector".
+    // Clients cannot write to /users, so roles are granted only in the Firebase console.
+    function isInspector() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'inspector';
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    // Inspector assessments: everyone signed in can see risk scores on the map, only inspectors write
+    match /assessments/{id} {
+      allow read: if signedIn();
+      allow write: if isInspector();
+
+      match /evidence/{fieldId} {
+        allow read, write: if isInspector();
+      }
+    }
+
+    // Citizen complaints (no photos here, so the public map stays light)
+    match /reports/{id} {
+      allow read: if signedIn();
+      allow create: if isInspector()
+        || (signedIn()
+            && request.resource.data.uid == request.auth.uid
+            && request.resource.data.status == 'Pending');
+      allow update, delete: if isInspector();
+    }
+
+    // Complaint photos: visible to the reporter and inspectors only
+    match /reportPhotos/{id} {
+      allow read: if isInspector() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isInspector() || (signedIn() && request.resource.data.uid == request.auth.uid);
+      allow update: if isInspector();
+    }
+  }
+}

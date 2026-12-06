@@ -1,0 +1,7 @@
+{
+  "name": "roadguard-ai-server",
+  "private": true,
+  "type": "module",
+  "scripts": { "start": "node index.js", "test": "node --test" },
+  "engines": { "node": ">=18" }
+}

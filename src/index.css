@@ -9,3 +9,11 @@ body {
 }
 
 button { font-family: inherit; }
+
+/* Printing (authority report): hide navigation and on-screen controls */
+.print-only { display: none; }
+@media print {
+  nav, .no-print { display: none !important; }
+  .print-only { display: block; }
+  body { background: #fff; }
+}

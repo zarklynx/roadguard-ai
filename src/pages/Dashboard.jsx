@@ -1,26 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import { collection, getDocs } from "firebase/firestore";
 import {
   PieChart, Pie, Cell, ResponsiveContainer, Tooltip,
   BarChart, Bar, XAxis, YAxis, CartesianGrid,
 } from "recharts";
-import { AlertTriangle, MapPin, Users, Gauge, Lightbulb } from "lucide-react";
+import { AlertTriangle, MapPin, Users, Gauge, Lightbulb, CheckCircle2 } from "lucide-react";
 import { db } from "../services/firebase";
-import { scoreRoads } from "../services/riskCalculator";
+import { scoreRoads, levelFromScore } from "../services/riskCalculator";
+import { LEVEL_COLORS, STATUS, statusOf } from "../services/constants";
+import ComplaintQueue from "../components/ComplaintQueue";
+import FilterBar from "../components/FilterBar";
+import { EMPTY_FILTERS, filterRoads } from "../services/filters";
+import { exportRoads } from "../services/exportCsv";
+import { wardOf, WARDS } from "../services/wards";
 
 /* ---------- constants ---------- */
 const LEVELS = ["Low", "Moderate", "High", "Critical"];
-const LEVEL_COLORS = {
-  Low: "#16a34a",
-  Moderate: "#f59e0b",
-  High: "#ea580c",
-  Critical: "#dc2626",
-};
-
-// Same thresholds as riskCalculator.js
-export const levelFromScore = (s) =>
-  s <= 30 ? "Low" : s <= 50 ? "Moderate" : s <= 75 ? "High" : "Critical";
-
 // Hazard type -> recommended improvement
 const RECOMMENDATIONS = {
   Pothole: "Resurface the damaged stretch and schedule regular pothole repair.",
@@ -30,27 +26,6 @@ const RECOMMENDATIONS = {
   "Poor lighting": "Install or repair streetlights, especially near crossings and turns.",
   "Near-miss": "Add a zebra crossing, speed limit signage and enforcement cameras.",
 };
-
-/* ---------- demo data (used when Firestore is empty/unreachable) ---------- */
-const DEMO_ASSESSMENTS = [
-  { id: "1", roadName: "MG Road Junction", score: 82, coverage: 92, reasons: ["Broken signal", "Heavy traffic", "Near-miss"] },
-  { id: "2", roadName: "Ring Road Bend", score: 77, coverage: 85, reasons: ["Dangerous turn", "Poor lighting"] },
-  { id: "3", roadName: "Station Road", score: 64, coverage: 78, reasons: ["Pothole", "Heavy traffic"] },
-  { id: "4", roadName: "Market Street", score: 58, coverage: 70, reasons: ["Near-miss", "Heavy traffic"] },
-  { id: "5", roadName: "College Avenue", score: 44, coverage: 88, reasons: ["Poor lighting"] },
-  { id: "6", roadName: "Lake View Road", score: 29, coverage: 95, reasons: [] },
-  { id: "7", roadName: "Temple Street", score: 51, coverage: 60, reasons: ["Pothole"] },
-];
-const DEMO_REPORTS = [
-  { id: "r1", type: "Pothole", severity: "High", roadName: "Station Road" },
-  { id: "r2", type: "Pothole", severity: "Medium", roadName: "Temple Street" },
-  { id: "r3", type: "Broken signal", severity: "High", roadName: "MG Road Junction" },
-  { id: "r4", type: "Heavy traffic", severity: "Medium", roadName: "MG Road Junction" },
-  { id: "r5", type: "Poor lighting", severity: "Medium", roadName: "Ring Road Bend" },
-  { id: "r6", type: "Dangerous turn", severity: "High", roadName: "Ring Road Bend" },
-  { id: "r7", type: "Near-miss", severity: "High", roadName: "Market Street" },
-  { id: "r8", type: "Near-miss", severity: "Low", roadName: "MG Road Junction" },
-];
 
 /* ---------- small UI pieces ---------- */
 const card = {
@@ -74,6 +49,8 @@ function Stat({ icon: Icon, label, value, color = "#2563eb" }) {
   );
 }
 
+const tblBtn = { border: "1px solid #d1d5db", background: "#f9fafb", borderRadius: 8, padding: "4px 10px", cursor: "pointer", fontSize: 12 };
+
 function LevelBadge({ level }) {
   return (
     <span
@@ -96,10 +73,12 @@ export default function Dashboard() {
   const [assessments, setAssessments] = useState([]);
   const [reports, setReports] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [usingDemo, setUsingDemo] = useState(false);
+  const [loadError, setLoadError] = useState("");
   const [viewing, setViewing] = useState(null); // road whose evidence is open
   const [evidence, setEvidence] = useState([]);
   const [evLoading, setEvLoading] = useState(false);
+  const [roadFilters, setRoadFilters] = useState(EMPTY_FILTERS);
+  const [showAllRoads, setShowAllRoads] = useState(false);
 
   const openEvidence = async (road) => {
     setViewing(road);
@@ -115,27 +94,26 @@ export default function Dashboard() {
     }
   };
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const [aSnap, rSnap] = await Promise.all([
-          getDocs(collection(db, "assessments")),
-          getDocs(collection(db, "reports")),
-        ]);
-        const a = aSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
-        const r = rSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
-        if (a.length === 0 && r.length === 0) throw new Error("empty");
-        setAssessments(scoreRoads(a, r)); // attaches each road's complaint count
-        setReports(r);
-      } catch {
-        setAssessments(DEMO_ASSESSMENTS);
-        setReports(DEMO_REPORTS);
-        setUsingDemo(true);
-      } finally {
-        setLoading(false);
-      }
-    })();
+  const load = useCallback(async () => {
+    try {
+      const [aSnap, rSnap] = await Promise.all([
+        getDocs(collection(db, "assessments")),
+        getDocs(collection(db, "reports")),
+      ]);
+      const a = aSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const r = rSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      setAssessments(scoreRoads(a, r)); // latest assessment per road + complaint counts
+      setReports(r);
+      setLoadError("");
+    } catch (err) {
+      console.error(err);
+      setLoadError("Could not load data from Firebase. Check your connection, inspector login and Firestore rules.");
+    } finally {
+      setLoading(false);
+    }
   }, []);
+
+  useEffect(() => { load(); }, [load]);
 
   const stats = useMemo(() => {
     const withLevel = assessments.map((a) => ({ ...a, level: a.level || levelFromScore(a.score) }));
@@ -149,7 +127,9 @@ export default function Dashboard() {
     const topRisk = [...withLevel].sort((a, b) => b.score - a.score).slice(0, 5);
 
     const typeCounts = {};
-    reports.forEach((r) => (typeCounts[r.type] = (typeCounts[r.type] || 0) + 1));
+    reports
+      .filter((r) => [STATUS.PENDING, STATUS.INSPECTED, STATUS.IN_PROGRESS].includes(statusOf(r)))
+      .forEach((r) => (typeCounts[r.type] = (typeCounts[r.type] || 0) + 1));
     const reportsByType = Object.entries(typeCounts)
       .map(([type, count]) => ({ type, count }))
       .sort((x, y) => y.count - x.count);
@@ -171,6 +151,13 @@ export default function Dashboard() {
     };
   }, [assessments, reports]);
 
+  // Risk table: filtered, highest score first; top 5 unless "Show all"
+  const filteredRoads = useMemo(
+    () => filterRoads(stats.withLevel, roadFilters, reports).sort((a, b) => b.score - a.score),
+    [stats.withLevel, roadFilters, reports]
+  );
+  const visibleRoads = showAllRoads ? filteredRoads : filteredRoads.slice(0, 5);
+
   if (loading) return <p style={{ padding: 24 }}>Loading dashboard…</p>;
 
   return (
@@ -179,9 +166,9 @@ export default function Dashboard() {
       <p style={{ color: "#6b7280", marginTop: 4 }}>
         Road hazard risk scores (0–100). These are design-stage indicators, not accident probabilities.
       </p>
-      {usingDemo && (
-        <div style={{ background: "#fef3c7", border: "1px solid #fcd34d", padding: 8, borderRadius: 8, marginBottom: 12, fontSize: 13 }}>
-          Showing demo data. Add assessments and reports to see live results.
+      {loadError && (
+        <div style={{ background: "#fee2e2", border: "1px solid #fca5a5", padding: 8, borderRadius: 8, marginBottom: 12, fontSize: 13 }}>
+          {loadError}
         </div>
       )}
 
@@ -189,7 +176,8 @@ export default function Dashboard() {
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 12 }}>
         <Stat icon={MapPin} label="Roads assessed" value={assessments.length} />
         <Stat icon={AlertTriangle} label="Critical roads" value={stats.critical} color={LEVEL_COLORS.Critical} />
-        <Stat icon={Users} label="Pending complaints" value={reports.filter((r) => r.status !== "Inspected").length} color="#7c3aed" />
+        <Stat icon={Users} label="Open complaints" value={reports.filter((r) => [STATUS.PENDING, STATUS.INSPECTED, STATUS.IN_PROGRESS].includes(statusOf(r))).length} color="#7c3aed" />
+        <Stat icon={CheckCircle2} label="Resolved" value={reports.filter((r) => statusOf(r) === STATUS.RESOLVED).length} color="#16a34a" />
         <Stat icon={Gauge} label="Average risk score" value={stats.avg} color={LEVEL_COLORS[levelFromScore(stats.avg)]} />
       </div>
 
@@ -218,7 +206,7 @@ export default function Dashboard() {
         </div>
 
         <div style={card}>
-          <h3 style={{ marginTop: 0 }}>Complaints by hazard type</h3>
+          <h3 style={{ marginTop: 0 }}>Open complaints by hazard type</h3>
           <ResponsiveContainer width="100%" height={260}>
             <BarChart data={stats.reportsByType} layout="vertical" margin={{ left: 20 }}>
               <CartesianGrid strokeDasharray="3 3" horizontal={false} />
@@ -233,7 +221,20 @@ export default function Dashboard() {
 
       {/* Highest-risk locations */}
       <div style={{ ...card, marginTop: 12 }}>
-        <h3 style={{ marginTop: 0 }}>Highest-risk locations</h3>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+          <h3 style={{ margin: 0 }}>Highest-risk locations</h3>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13, color: "#6b7280" }}>
+            Showing {visibleRoads.length} of {filteredRoads.length}
+            {filteredRoads.length > 5 && (
+              <button style={tblBtn} onClick={() => setShowAllRoads(!showAllRoads)}>{showAllRoads ? "Show top 5" : "Show all"}</button>
+            )}
+            <button style={tblBtn} disabled={filteredRoads.length === 0} onClick={() => exportRoads(filteredRoads)}>Export CSV</button>
+            <Link to="/report" style={{ ...tblBtn, textDecoration: "none", color: "#fff", background: "#2563eb", border: "1px solid #2563eb" }}>
+              Report for authorities
+            </Link>
+          </div>
+        </div>
+        <FilterBar filters={roadFilters} onChange={setRoadFilters} show={["level", "status", "type", "severity", "area", "date"]} />
         <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 14 }}>
           <thead>
             <tr style={{ textAlign: "left", color: "#6b7280", borderBottom: "1px solid #e5e7eb" }}>
@@ -241,6 +242,7 @@ export default function Dashboard() {
               <th>Road</th>
               <th>Score</th>
               <th>Level</th>
+              {WARDS.length > 0 && <th>Area</th>}
               <th>Data coverage</th>
               <th>Complaints</th>
               <th>Evidence</th>
@@ -248,12 +250,13 @@ export default function Dashboard() {
             </tr>
           </thead>
           <tbody>
-            {stats.topRisk.map((r, i) => (
+            {visibleRoads.map((r, i) => (
               <tr key={r.id} style={{ borderBottom: "1px solid #f3f4f6" }}>
                 <td style={{ padding: 8 }}>{i + 1}</td>
                 <td style={{ fontWeight: 600 }}>{r.roadName}</td>
                 <td>{r.score}/100</td>
                 <td><LevelBadge level={r.level} /></td>
+                {WARDS.length > 0 && <td>{wardOf(r)}</td>}
                 <td>{r.coverage != null ? `${r.coverage}%` : "—"}</td>
                 <td>{r.communityCount ?? 0}</td>
                 <td>
@@ -282,6 +285,7 @@ export default function Dashboard() {
             ))}
           </tbody>
         </table>
+        {visibleRoads.length === 0 && <p style={{ color: "#6b7280" }}>No roads match these filters.</p>}
       </div>
 
       {/* Evidence viewer */}
@@ -320,50 +324,16 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* Inspection queue */}
-      <div style={{ ...card, marginTop: 12 }}>
-        <h3 style={{ marginTop: 0 }}>Inspection queue (pending complaints)</h3>
-        {reports.filter((r) => r.status !== "Inspected").length === 0 ? (
-          <p style={{ color: "#6b7280" }}>No pending complaints.</p>
-        ) : (
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 14 }}>
-            <thead>
-              <tr style={{ textAlign: "left", color: "#6b7280", borderBottom: "1px solid #e5e7eb" }}>
-                <th style={{ padding: 8 }}>Road</th>
-                <th>Problem</th>
-                <th>Severity</th>
-                <th>Verification</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {reports
-                .filter((r) => r.status !== "Inspected")
-                .sort((a, b) => ({ High: 3, Medium: 2, Low: 1 }[b.severity] || 0) - ({ High: 3, Medium: 2, Low: 1 }[a.severity] || 0))
-                .slice(0, 8)
-                .map((r) => (
-                  <tr key={r.id} style={{ borderBottom: "1px solid #f3f4f6" }}>
-                    <td style={{ padding: 8, fontWeight: 600 }}>{r.roadName}</td>
-                    <td>{r.type}</td>
-                    <td>{r.severity}</td>
-                    <td style={{ fontSize: 12, color: r.needsReview ? "#dc2626" : r.locationVerified ? "#16a34a" : "#6b7280" }}>
-                      {r.needsReview ? "⚠ needs review" : r.locationVerified ? "✓ location + photo checked" : "—"}
-                    </td>
-                    <td>Pending inspection</td>
-                  </tr>
-                ))}
-            </tbody>
-          </table>
-        )}
-      </div>
+      {/* Complaint queue: inspect, start work, resolve with an after photo */}
+      <ComplaintQueue reports={reports} roads={stats.withLevel} onChanged={load} />
 
       {/* Recommendations */}
       <div style={{ ...card, marginTop: 12 }}>
         <h3 style={{ marginTop: 0, display: "flex", alignItems: "center", gap: 8 }}>
-          <Lightbulb size={18} /> Recommended improvements (from complaints)
+          <Lightbulb size={18} /> Recommended improvements (from open complaints)
         </h3>
         {stats.recs.length === 0 ? (
-          <p style={{ color: "#6b7280" }}>No complaints yet.</p>
+          <p style={{ color: "#6b7280" }}>No open complaints.</p>
         ) : (
           <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.7 }}>
             {stats.recs.map((r) => (
