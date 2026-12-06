@@ -1,4 +1,4 @@
 {
-  "functions": { "api/validate-photo.js": { "maxDuration": 30 } },
+  "functions": { "api/validatephoto.js": { "maxDuration": 30 } },
   "rewrites": [{ "source": "/((?!api/).*)", "destination": "/" }]
 }
