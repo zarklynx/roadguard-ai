@@ -1,0 +1,11 @@
+/* Replace the default Vite styles with this */
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: #f3f4f6;
+  color: #111827;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+button { font-family: inherit; }
