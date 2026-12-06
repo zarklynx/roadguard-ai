@@ -203,6 +203,18 @@ async function askModel(p) {
 }
 
 async function readJson(req) {
+  // Vercel may provide a parsed body; local Node requests arrive as a stream.
+  if (req.body !== undefined) {
+    const body = req.body;
+    if (body && typeof body === "object" && !Buffer.isBuffer(body)) return body;
+    const raw = Buffer.isBuffer(body) ? body.toString("utf8") : String(body ?? "");
+    if (Buffer.byteLength(raw, "utf8") > MAX_BODY) {
+      throw new HttpError(413, "Request too large");
+    }
+    try { return JSON.parse(raw); }
+    catch { throw new HttpError(400, "Bad JSON"); }
+  }
+
   let size = 0;
   const chunks = [];
   for await (const c of req) {
@@ -210,7 +222,8 @@ async function readJson(req) {
     if (size > MAX_BODY) throw new HttpError(413, "Request too large");
     chunks.push(c);
   }
-  try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { throw new HttpError(400, "Bad JSON"); }
+  try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  catch { throw new HttpError(400, "Bad JSON"); }
 }
 
 /* ------------------------------ server ------------------------------ */
